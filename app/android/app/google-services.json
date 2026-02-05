@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "290654515603",
+    "project_id": "the-matrix-5e852",
+    "storage_bucket": "the-matrix-5e852.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:290654515603:android:61b11a3a7bb81932c0b866",
+        "android_client_info": {
+          "package_name": "com.example.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAbpSIwz-cfZ1LaLYuVJgFqtZFAMY0mKrU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
