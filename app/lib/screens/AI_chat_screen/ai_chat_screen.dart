@@ -17,6 +17,16 @@ class _AiChatScreenState extends State<AiChatScreen>
   bool _isAnalyzing = false;
   bool _showDataVerification = true;
   String? _sessionId;
+  Map<String, dynamic> _onboardingData = {};
+  String? _currentRecommendation;
+  double? _fhsScore;
+  String? _fhsCategory;
+  String? _recommendationTitle;
+  String? _recommendationDescription;
+  String? _projectedGain;
+  double? _savingsRatePct;
+  double? _debtToIncomePct;
+  double? _emergencyFundMonths;
 
   // Chat messages
   final List<ChatMessage> _messages = [];
@@ -29,6 +39,7 @@ class _AiChatScreenState extends State<AiChatScreen>
   final TextEditingController _expensesController = TextEditingController();
   final TextEditingController _savingsController = TextEditingController();
   final TextEditingController _debtController = TextEditingController();
+  final TextEditingController _ageController = TextEditingController();
   double _riskTolerance = 0.5;
 
   @override
@@ -47,6 +58,7 @@ class _AiChatScreenState extends State<AiChatScreen>
     _expensesController.dispose();
     _savingsController.dispose();
     _debtController.dispose();
+    _ageController.dispose();
     _messageController.dispose();
     _scrollController.dispose();
     _typingAnimationController.dispose();
@@ -67,10 +79,13 @@ class _AiChatScreenState extends State<AiChatScreen>
         if (onboardingDoc.exists && mounted) {
           final data = onboardingDoc.data() as Map<String, dynamic>;
           setState(() {
+            _onboardingData = data;
             _incomeController.text = (data['monthlyIncome'] ?? 0).toString();
-            _expensesController.text = (data['debtAmount'] ?? 0).toString();
             _savingsController.text = (data['monthlySavings'] ?? 0).toString();
             _debtController.text = (data['debtAmount'] ?? 0).toString();
+            if (data['age'] != null) {
+              _ageController.text = data['age'].toString();
+            }
             _isLoading = false;
           });
         } else {
@@ -105,33 +120,80 @@ class _AiChatScreenState extends State<AiChatScreen>
     _scrollToBottom();
 
     try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw Exception('User not logged in');
+      }
+
+      final monthlyIncome = double.tryParse(_incomeController.text) ?? 0;
+      final monthlyExpenses = double.tryParse(_expensesController.text) ?? 0;
+      final totalSavings = double.tryParse(_savingsController.text) ?? 0;
+      final totalDebt = double.tryParse(_debtController.text) ?? 0;
+      final age = int.tryParse(_ageController.text) ?? 0;
+
+      final ob = _onboardingData;
+      final payload = {
+        'user_id': user.uid,
+        'onboarding': {
+          'monthlyIncome': (ob['monthlyIncome'] as num?)?.toDouble() ?? monthlyIncome,
+          'monthlySavings': (ob['monthlySavings'] as num?)?.toDouble() ?? 0,
+          'spendingCategories': ob['spendingCategories'] ?? [],
+          'debtAmount': (ob['debtAmount'] as num?)?.toDouble() ?? totalDebt,
+          'financialGoal': ob['financialGoal'] ?? '',
+          'numberOfDependents': ob['numberOfDependents'] ?? 0,
+          'hasEmergencyFund': ob['hasEmergencyFund'] ?? false,
+          'age': age,
+        },
+        'verification': {
+          'monthly_income': monthlyIncome,
+          'monthly_expenses': monthlyExpenses,
+          'total_savings': totalSavings,
+          'total_debt': totalDebt,
+          'risk_tolerance': _riskTolerance,
+        },
+      };
+
+      final encodedPayload = jsonEncode(payload);
+      debugPrint('[chat/start] POST payload: $encodedPayload');
+
       final response = await http.post(
-        Uri.parse('http://10.143.198.223:8000/chat/analyze'),
+        Uri.parse('http://192.168.8.134:8000/api/v1/mobile/chat/start'),
         headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'financial_state': {
-            'income': double.tryParse(_incomeController.text) ?? 0,
-            'expenses': double.tryParse(_expensesController.text) ?? 0,
-            'savings': double.tryParse(_savingsController.text) ?? 0,
-            'debt': double.tryParse(_debtController.text) ?? 0,
-            'risk_tolerance': _riskTolerance,
-          },
-        }),
+        body: encodedPayload,
       );
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
+        final analysis = data['analysis'] as Map<String, dynamic>?;
+        final fh = analysis?['financial_health'] as Map<String, dynamic>?;
+        final rec = analysis?['recommendation'] as Map<String, dynamic>?;
+        final l2 = analysis?['xai_explanation']?['layer2_counterfactual']
+            as Map<String, dynamic>?;
+        final metrics =
+            analysis?['derived_metrics'] as Map<String, dynamic>?;
 
         // Remove loading message
         setState(() {
           _messages.removeWhere((msg) => msg.isLoading);
-          _sessionId = data['session_id'];
+          _sessionId = data['user_id'];
+          _fhsScore = (fh?['score'] as num?)?.toDouble();
+          _fhsCategory = fh?['category'] as String?;
+          _currentRecommendation = rec?['action_code'] as String?;
+          _recommendationTitle = rec?['title'] as String?;
+          _recommendationDescription = rec?['description'] as String?;
+          _projectedGain = l2?['projected_fhs_gain'] as String?;
+          _savingsRatePct =
+              (metrics?['savings_rate_pct'] as num?)?.toDouble();
+          _debtToIncomePct =
+              (metrics?['debt_to_income_pct'] as num?)?.toDouble();
+          _emergencyFundMonths =
+              (metrics?['emergency_fund_months'] as num?)?.toDouble();
         });
 
         // Add AI response
         _messages.add(
           ChatMessage(
-            text: data['analysis'] ?? 'Analysis completed!',
+            text: data['initial_message'] ?? 'Analysis completed!',
             isUser: false,
             isLoading: false,
             timestamp: DateTime.now(),
@@ -209,10 +271,16 @@ class _AiChatScreenState extends State<AiChatScreen>
     _scrollToBottom();
 
     try {
+      final encodedPayload = json.encode({
+        'user_id': _sessionId,
+        'message': userMessage,
+      });
+      debugPrint('[chat/message] POST payload: $encodedPayload');
+
       final response = await http.post(
-        Uri.parse('http://10.143.198.223:8000/chat/ask'),
+        Uri.parse('http://192.168.8.134:8000/api/v1/mobile/chat/message'),
         headers: {'Content-Type': 'application/json'},
-        body: json.encode({'session_id': _sessionId, 'question': userMessage}),
+        body: encodedPayload,
       );
 
       setState(() {
@@ -221,9 +289,17 @@ class _AiChatScreenState extends State<AiChatScreen>
 
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
-        final aiResponse = data['answer'] ?? 'No response from AI';
+        final aiResponse = data['response'] ?? 'No response from AI';
+        final score = (data['fhs_score'] as num?)?.toDouble();
+        final recCode = data['current_recommendation'] as String?;
 
         setState(() {
+          if (score != null) _fhsScore = score;
+          if (recCode != null && recCode != _currentRecommendation) {
+            _currentRecommendation = recCode;
+            _recommendationTitle = _formatRecommendation(recCode);
+            _recommendationDescription = null;
+          }
           _messages.add(
             ChatMessage(
               text: aiResponse,
@@ -316,6 +392,15 @@ class _AiChatScreenState extends State<AiChatScreen>
                   _showDataVerification = true;
                   _messages.clear();
                   _sessionId = null;
+                  _fhsScore = null;
+                  _currentRecommendation = null;
+                  _fhsCategory = null;
+                  _recommendationTitle = null;
+                  _recommendationDescription = null;
+                  _projectedGain = null;
+                  _savingsRatePct = null;
+                  _debtToIncomePct = null;
+                  _emergencyFundMonths = null;
                 });
               },
             ),
@@ -376,6 +461,14 @@ class _AiChatScreenState extends State<AiChatScreen>
             _debtController,
             Icons.credit_card,
             Colors.red,
+          ),
+          SizedBox(height: 16),
+          _buildInputCard(
+            'Age',
+            _ageController,
+            Icons.person_outline,
+            Colors.teal,
+            isCurrency: false,
           ),
           SizedBox(height: 24),
 
@@ -481,9 +574,242 @@ class _AiChatScreenState extends State<AiChatScreen>
     );
   }
 
+  String _formatRecommendation(String code) {
+    return code
+        .toLowerCase()
+        .split('_')
+        .where((w) => w.isNotEmpty)
+        .map((w) => '${w[0].toUpperCase()}${w.substring(1)}')
+        .join(' ');
+  }
+
+  Color _scoreColor(double score) {
+    if (score >= 80) return Colors.green;
+    if (score >= 60) return Color(0xFFFF9800);
+    if (score >= 40) return Colors.orange;
+    return Colors.red;
+  }
+
+  Widget _buildMetricChip(String label, String value, IconData icon) {
+    return Container(
+      padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.grey[300]!),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: Color(0xFFFF9800)),
+          SizedBox(width: 6),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: TextStyle(fontSize: 9, color: Colors.grey[600]),
+              ),
+              Text(
+                value,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.black87,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRecommendationBanner() {
+    final title = _recommendationTitle ??
+        (_currentRecommendation != null
+            ? _formatRecommendation(_currentRecommendation!)
+            : null);
+
+    final metricChips = <Widget>[];
+    if (_savingsRatePct != null) {
+      metricChips.add(_buildMetricChip(
+        'Savings Rate',
+        '${_savingsRatePct!.toStringAsFixed(1)}%',
+        Icons.savings,
+      ));
+    }
+    if (_emergencyFundMonths != null) {
+      metricChips.add(_buildMetricChip(
+        'Emergency Fund',
+        '${_emergencyFundMonths!.toStringAsFixed(1)} mo',
+        Icons.shield,
+      ));
+    }
+    if (_debtToIncomePct != null) {
+      metricChips.add(_buildMetricChip(
+        'Debt/Income',
+        '${_debtToIncomePct!.toStringAsFixed(1)}%',
+        Icons.credit_card,
+      ));
+    }
+
+    return Container(
+      margin: EdgeInsets.fromLTRB(12, 10, 12, 0),
+      padding: EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [Color(0xFFFFF3E0), Color(0xFFFFE0B2)],
+        ),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Color(0xFFFF9800).withOpacity(0.3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (_fhsScore != null) ...[
+                Column(
+                  children: [
+                    Container(
+                      width: 60,
+                      height: 60,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: _scoreColor(_fhsScore!),
+                          width: 3,
+                        ),
+                      ),
+                      child: Center(
+                        child: Text(
+                          _fhsScore!.toStringAsFixed(0),
+                          style: TextStyle(
+                            color: _scoreColor(_fhsScore!),
+                            fontSize: 20,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (_fhsCategory != null) ...[
+                      SizedBox(height: 4),
+                      Text(
+                        _fhsCategory!.toUpperCase(),
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.bold,
+                          color: _scoreColor(_fhsScore!),
+                          letterSpacing: 0.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                SizedBox(width: 14),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'CURRENT RECOMMENDATION',
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: Colors.grey[700],
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
+                    SizedBox(height: 3),
+                    if (title != null)
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: 15,
+                          color: Colors.black87,
+                          fontWeight: FontWeight.bold,
+                          height: 1.2,
+                        ),
+                      ),
+                    if (_recommendationDescription != null) ...[
+                      SizedBox(height: 4),
+                      Text(
+                        _recommendationDescription!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey[800],
+                          height: 1.3,
+                        ),
+                      ),
+                    ],
+                    if (_projectedGain != null) ...[
+                      SizedBox(height: 6),
+                      Container(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.green[50],
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.green[200]!),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.trending_up,
+                              size: 12,
+                              color: Colors.green[700],
+                            ),
+                            SizedBox(width: 4),
+                            Text(
+                              'Projected gain: $_projectedGain',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Colors.green[800],
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (metricChips.isNotEmpty) ...[
+            SizedBox(height: 10),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (int i = 0; i < metricChips.length; i++) ...[
+                    metricChips[i],
+                    if (i < metricChips.length - 1) SizedBox(width: 8),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildChatView() {
     return Column(
       children: [
+        if (_fhsScore != null || _currentRecommendation != null)
+          _buildRecommendationBanner(),
         // Chat messages
         Expanded(
           child: _messages.isEmpty
@@ -693,8 +1019,9 @@ class _AiChatScreenState extends State<AiChatScreen>
     String label,
     TextEditingController controller,
     IconData icon,
-    Color color,
-  ) {
+    Color color, {
+    bool isCurrency = true,
+  }) {
     return Container(
       padding: EdgeInsets.all(20),
       decoration: BoxDecoration(
@@ -730,7 +1057,7 @@ class _AiChatScreenState extends State<AiChatScreen>
             controller: controller,
             keyboardType: TextInputType.number,
             decoration: InputDecoration(
-              prefixText: 'Rs. ',
+              prefixText: isCurrency ? 'Rs. ' : null,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(12),
                 borderSide: BorderSide(color: Colors.grey[300]!),
